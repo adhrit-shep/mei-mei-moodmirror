@@ -1,0 +1,5 @@
+Pillow
+opencv-python>=4.8,<5
+deepface
+tf-keras
+hsemotion-onnx==0.3.1

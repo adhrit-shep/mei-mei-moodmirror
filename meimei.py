@@ -1,4 +1,8 @@
+import logging
 import tkinter as tk
+# hsemotion-onnx imports urllib but uses urllib.request to download its weights.
+import urllib.request
+from collections import deque
 from pathlib import Path
 
 try:
@@ -17,8 +21,23 @@ try:
 except ImportError:
 	DeepFace = None
 
+try:
+	from hsemotion_onnx.facial_emotions import HSEmotionRecognizer
+except ImportError:
+	HSEmotionRecognizer = None
+
 
 IMAGE_DIR = Path(__file__).parent / "images"
+HSEMOTION_LABELS = (
+	"Angry",
+	"Contempt",
+	"Disgusted",
+	"Fearful",
+	"Happy",
+	"Neutral",
+	"Sad",
+	"Surprised",
+)
 IMAGE_FILES = {
 	"Happy": ("happy.png", "happy.jpg", "happy.jpeg"),
 	"Sad": ("sad.png", "sad.jpg", "sad.jpeg"),
@@ -26,6 +45,7 @@ IMAGE_FILES = {
 	"Angry": ("angry.png", "angry.jpg", "angry.jpeg"),
 	"Fearful": ("fearful.png", "fearful.jpg", "fearful.jpeg"),
 	"Disgusted": ("disgusted.png", "disgusted.jpg", "disgusted.jpeg"),
+	"Contempt": ("contempt.png", "contempt.jpg", "contempt.jpeg"),
 	"Neutral": ("neutral.png", "neutral.jpg", "neutral.jpeg"),
 }
 
@@ -37,6 +57,7 @@ EXPRESSIONS = {
 	"Angry": ("A grumpy meimei", "#e76f51", "#6d1a36"),
 	"Fearful": ("A nervous meimei", "#bde0fe", "#3a506b"),
 	"Disgusted": ("A unimpressed meimei", "#b7d89c", "#386641"),
+	"Contempt": ("A smug meimei", "#d9c2a7", "#754c24"),
 	"Neutral": ("A sleepy meimei", "#cdb4db", "#5a189a"),
 }
 
@@ -54,14 +75,52 @@ class MeimeiReactionApp:
 		self.face_detector = None
 		self.smile_detector = None
 		self.deepface = DeepFace
+		self.emotion_model = None
+		self.emotion_model_attempted = False
+		self.detection_warning = (
+			"HSEmotion unavailable; using DeepFace fallback"
+			if HSEmotionRecognizer is None and self.deepface is not None
+			else "Emotion models unavailable; install requirements.txt"
+			if HSEmotionRecognizer is None
+			else None
+		)
+		self.expression_history = deque(maxlen=2)
+		self.last_expression = "Happy"
+		self.last_confidence = 0
 		if cv2 is not None:
-			cascade_dir = Path(cv2.data.haarcascades)
-			self.face_detector = cv2.CascadeClassifier(
-				str(cascade_dir / "haarcascade_frontalface_default.xml")
-			)
-			self.smile_detector = cv2.CascadeClassifier(
-				str(cascade_dir / "haarcascade_smile.xml")
-			)
+			cascade_dirs = []
+			if hasattr(cv2, "data") and getattr(cv2.data, "haarcascades", None):
+				cascade_dirs.append(Path(cv2.data.haarcascades))
+			cv2_dir = Path(cv2.__file__).resolve().parent if getattr(cv2, "__file__", None) else None
+			if cv2_dir is not None:
+				cascade_dirs.extend([
+					cv2_dir / "data" / "haarcascades",
+					cv2_dir.parent / "share" / "opencv4" / "haarcascades",
+				])
+			seen = set()
+			for cascade_dir in cascade_dirs:
+				if not isinstance(cascade_dir, Path):
+					continue
+				if not cascade_dir.exists() or not cascade_dir.is_dir():
+					continue
+				canonical = str(cascade_dir.resolve())
+				if canonical in seen:
+					continue
+				seen.add(canonical)
+				face_path = cascade_dir / "haarcascade_frontalface_default.xml"
+				smile_path = cascade_dir / "haarcascade_smile.xml"
+				if face_path.exists():
+					self.face_detector = cv2.CascadeClassifier(str(face_path))
+				if smile_path.exists():
+					self.smile_detector = cv2.CascadeClassifier(str(smile_path))
+				if self.face_detector is not None and not self.face_detector.empty():
+					break
+			if self.face_detector is not None and self.face_detector.empty():
+				self.face_detector = None
+			if self.smile_detector is not None and self.smile_detector.empty():
+				self.smile_detector = None
+		if self.deepface is None:
+			self.deepface = None
 		root.protocol("WM_DELETE_WINDOW", self.close)
 
 		self.camera_stage = tk.Frame(root, bg="#20232a")
@@ -128,13 +187,28 @@ class MeimeiReactionApp:
 		self.show_reaction("Happy")
 
 	def show_reaction(self, expression):
-		description, fur, accent = EXPRESSIONS[expression]
+		description, fur, accent = EXPRESSIONS.get(expression, EXPRESSIONS["Neutral"])
 		self.expression.set(expression)
 		self.result.configure(
 			text=f"{expression}  |  preview"
 		)
 		if not self.show_image(expression):
 			self.draw_cat(fur, accent, expression)
+
+	def _smooth_expression(self, expression, confidence):
+		self.expression_history.append((expression, confidence))
+		if len(self.expression_history) < 2:
+			self.last_expression = expression
+			self.last_confidence = confidence
+			return expression, confidence
+
+		previous_expression, previous_confidence = self.expression_history[0]
+		if expression != previous_expression:
+			return self.last_expression, self.last_confidence
+
+		self.last_expression = expression
+		self.last_confidence = round((previous_confidence + confidence) / 2)
+		return self.last_expression, self.last_confidence
 
 	def start_camera(self):
 		if cv2 is None or Image is None:
@@ -169,10 +243,12 @@ class MeimeiReactionApp:
 			self.stop_camera()
 			return
 		expression, confidence = self.detect_expression(frame)
+		expression, confidence = self._smooth_expression(expression, confidence)
 		self.show_reaction(expression)
-		self.result.configure(
-			text=f"{expression}  |  {confidence}% confidence"
-		)
+		result_text = f"{expression}  |  {confidence}% confidence"
+		if self.detection_warning:
+			result_text += f"  |  {self.detection_warning}"
+		self.result.configure(text=result_text)
 		frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 		image = Image.fromarray(frame)
 		camera_width = max(self.camera_stage.winfo_width(), 640)
@@ -183,6 +259,48 @@ class MeimeiReactionApp:
 		self.root.after(40, self.update_camera)
 
 	def detect_expression(self, frame):
+		if HSEmotionRecognizer is not None and cv2 is not None and self.face_detector is not None:
+			gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+			faces = self.face_detector.detectMultiScale(
+				gray, scaleFactor=1.1, minNeighbors=6, minSize=(40, 40)
+			)
+			if len(faces) == 0:
+				return "Neutral", 20
+
+			x, y, width, height = max(faces, key=lambda face: face[2] * face[3])
+			padding_x = int(width * 0.12)
+			padding_y = int(height * 0.12)
+			left = max(0, x - padding_x)
+			top = max(0, y - padding_y)
+			right = min(frame.shape[1], x + width + padding_x)
+			bottom = min(frame.shape[0], y + height + padding_y)
+			face_rgb = cv2.cvtColor(
+				frame[top:bottom, left:right], cv2.COLOR_BGR2RGB
+			)
+
+			try:
+				if not self.emotion_model_attempted:
+					self.emotion_model_attempted = True
+					self.emotion_model = HSEmotionRecognizer(model_name="enet_b2_8")
+				if self.emotion_model is not None:
+					_, scores = self.emotion_model.predict_emotions(face_rgb, logits=False)
+					score_values = [float(score) for score in scores]
+					if len(score_values) != len(HSEMOTION_LABELS):
+						raise ValueError("HSEmotion returned an unexpected number of scores")
+					best_index = max(
+						range(len(score_values)), key=score_values.__getitem__
+					)
+					return (
+						HSEMOTION_LABELS[best_index],
+						round(score_values[best_index] * 100),
+					)
+			except Exception as exc:
+				if self.detection_warning is None:
+					logging.exception("HSEmotion analysis failed")
+					self.detection_warning = (
+						f"HSEmotion error ({type(exc).__name__}); using DeepFace fallback"
+					)
+
 		if self.deepface is not None:
 			try:
 				analysis = self.deepface.analyze(
@@ -190,9 +308,11 @@ class MeimeiReactionApp:
 					actions=["emotion"],
 					detector_backend="opencv",
 					enforce_detection=False,
-					 silent=True,
+					silent=True,
 				)
 				result = analysis[0] if isinstance(analysis, list) else analysis
+				if not isinstance(result, dict):
+					raise TypeError("DeepFace returned an unexpected result format")
 				emotion_names = {
 					"happy": "Happy",
 					"sad": "Sad",
@@ -206,20 +326,42 @@ class MeimeiReactionApp:
 				best_emotion = result.get("dominant_emotion", "neutral")
 				expression = emotion_names.get(best_emotion, "Neutral")
 				confidence = round(float(scores.get(best_emotion, 0)))
+				if confidence < 25 and expression == "Neutral":
+					confidence = 25
 				return expression, confidence
-			except Exception:
-				pass
+			except Exception as exc:
+				if self.detection_warning is None:
+					logging.exception("DeepFace emotion analysis failed")
+					self.detection_warning = (
+						f"Emotion model error ({type(exc).__name__}); check terminal"
+					)
+
+		if cv2 is None or self.face_detector is None:
+			return "Neutral", 0
 
 		gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-		faces = self.face_detector.detectMultiScale(gray, 1.2, 5)
+		faces = self.face_detector.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=6, minSize=(40, 40))
 		if len(faces) == 0:
 			return "Neutral", 20
+
+		best_face = None
+		best_area = 0
 		for x, y, width, height in faces:
-			face_region = gray[y + height // 3:y + height, x:x + width]
-			smiles = self.smile_detector.detectMultiScale(face_region, 1.7, 20)
+			area = width * height
+			if area > best_area:
+				best_area = area
+				best_face = (x, y, width, height)
+		if best_face is None:
+			return "Neutral", 20
+
+		x, y, width, height = best_face
+		face_region = gray[max(0, y + height // 4):y + height, x:x + width]
+		if self.smile_detector is not None:
+			smiles = self.smile_detector.detectMultiScale(face_region, scaleFactor=1.7, minNeighbors=18, minSize=(10, 10))
 			if len(smiles) > 0:
-				return "Happy", min(95, 65 + len(smiles) * 10)
-		return "Neutral", 60
+				return "Happy", min(98, 72 + len(smiles) * 8)
+
+		return "Neutral", 20
 
 	def close(self):
 		self.stop_camera()
@@ -255,8 +397,13 @@ class MeimeiReactionApp:
 		self.canvas.create_oval(105, 100, 125, 125, fill=accent, outline=accent)
 		self.canvas.create_oval(195, 100, 215, 125, fill=accent, outline=accent)
 		self.canvas.create_oval(145, 130, 165, 145, fill=accent, outline=accent)
-		mouth_y = 112 if expression == "Happy" else 106 if expression == "Sad" else 112
-		self.canvas.create_arc(130, mouth_y + 30, 180, 180, start=180, extent=180, outline=accent, width=3)
+		if expression == "Contempt":
+			self.canvas.create_line(
+				132, 160, 154, 160, 184, 150, smooth=True, fill=accent, width=3
+			)
+		else:
+			mouth_y = 112 if expression == "Happy" else 106 if expression == "Sad" else 112
+			self.canvas.create_arc(130, mouth_y + 30, 180, 180, start=180, extent=180, outline=accent, width=3)
 		self.canvas.create_text(160, 225, text=expression.lower(), fill=accent, font=("Arial", 12, "bold"))
 
 
